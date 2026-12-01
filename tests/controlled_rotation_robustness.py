@@ -1,6 +1,5 @@
 """Held-out robustness and accuracy/recovery comparisons for Rotation-PCA vs QR-Oja.
 
-Save as tests/controlled_rotation_pareto.py in the rotation-pca repository.
 Example (small exploratory run):
     uv run python -m tests.controlled_rotation_pareto \
       --D 20 --d 5 --dev-trials 5 --test-trials 20 \
