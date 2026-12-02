@@ -135,118 +135,66 @@ class dorkPCA(BaseEstimator, TransformerMixin):
 
 
     # rotation matrix
-    def make_rotation_matrix(self,v,w,alpha):
-      """
-      Make a rotation matrix that rotates in the plane between v and w
-      by an angle that is a proportion alpha of the original angle.
-      The direction of rotation will be from v to w
+    def _rotation_plane(self, v, w, alpha):
+        nv, nw = np.linalg.norm(v), np.linalg.norm(w)
+        if nv == 0 or nw == 0 or alpha == 0:
+            return None
+        ratio = np.dot(v, w)/(nv*nw)
+        if abs(ratio) >= 1:
+            return None
+        Q, _ = np.linalg.qr(np.column_stack((v, w)), mode='reduced')
+        if Q.shape[1] < 2:
+            return None
+        wp = np.dot(v,w)/np.dot(v,v)*v
+        wq = w-wp
+        if np.sign(wp @ Q[:,0]) != np.sign(wq @ Q[:,1]):
+            Q[:,1] = -Q[:,1]
+        phi = alpha*np.arccos(ratio)
+        return Q, np.array([[np.cos(phi)-1, -np.sin(phi)], [np.sin(phi), np.cos(phi)-1]])
 
-      Parameters
-      ----------
-      v, w : (numpy arrays) The two vectors that define the plane.
-      alpha : (scalar) The proportion of the original angle that we want to rotate through.
+    def make_rotation_matrix(self, v, w, alpha):
+        plane = self._rotation_plane(v, w, alpha)
+        if plane is None:
+            return np.eye(len(v))
+        Q, delta = plane
+        return np.eye(len(v)) + (Q @ delta) @ Q.T
 
-      Returns
-      -------
-        The rotation matrix.
-      """
+    def _apply_rotation(self, v, w, alpha, Gamma):
+        plane = self._rotation_plane(v, w, alpha)
+        if plane is None:
+            return Gamma
+        Q, delta = plane
+        return Gamma + Q @ (delta @ (Q.T @ Gamma))
 
-      D = len(v)
-
-      # make a matrix that has v, w as first two columns
-      # and random columns to make it into a square matrix
-      S = np.vstack([v,w, np.random.rand(D-2,D)]).T
-
-      # orthonormalize:
-      Q, _ = np.linalg.qr(S)
-      # this normalizes the first column
-      # first and second column still span the original plane of (v,w)
-      # the remaining columns are an orthonormal basis for the orthogonal complement of (v,w)
-
-      # check the residue of w after projecting onto v
-      wp = np.dot(v,w)/np.dot(v,v)*v
-      wq = w-wp
-
-      # check if the signs are ok
-      if np.sign(wp @ Q[:,0]) != np.sign(wq @ Q[:,1]):
-        Q[:,1] = -Q[:,1] # flip the sign of the second column of Q
-
-      # find the original angle theta between (v,w)
-      ratio = np.dot(v,w)/(np.linalg.norm(v)*np.linalg.norm(w))
-      if np.abs(ratio) >= 1:
-        theta = 0 # if there is something wrong with the ratio, just don't rotate
-      else:
-        theta = np.arccos(ratio)
-
-      # calculate the final rotation angle phi that we want to rotate by
-      phi = alpha*theta
-
-      # 2x2 rotation matrix through an angle phi
-      R = np.array([[np.cos(phi), -np.sin(phi)], [np.sin(phi), np.cos(phi)]])
-
-      # make this into a DxD matrix, filling in with identity matrix
-      B = np.eye(D)
-      B[:2,:2] = R
-
-      # return the final rotation matrix
-      return Q @ B @ Q.T
-
-    # process one sample of data
     def _fit_one(self, x):
-        # if kernel function is called, first change x into h using compute_kernel_datum
         if self.kernel_function is None:
             h = x
         else:
             h = self.compute_kernel_datum(x, self.U, self.kernel_function, self.rbf_gamma, self.poly)
-
-        # calculate distance and weight
         z = self._z_distance(h)
         weight = self._dPsi(z)
-
-        # update mean estimate mu
         g_mu = self._grad_mu(h, weight)
         self.mu_ = self.mu_ - self.mu_learning_rate*g_mu
-
-        # calculate eigenvalues
         self.evals_ = (1-self.evals_learning_rate*weight)*self.evals_ + self.evals_learning_rate*weight*(self._loadings(h))**2
-
-        # sort the Gamma vectors
-        self.Gamma_ = self.Gamma_[:, np.argsort(self.evals_)[::-1]] # sort the columns of Gamma based on evals
-        self.evals_ = np.sort(self.evals_)[::-1] # also sort the evals themselves
-
-        if(self.rotation):
-            # prepare for rotation from the closest vector of Gamma towards the data sample
-            # find the vector closest to the new data vector
-            v = self.Gamma_[:,np.argmax(np.abs((h-self.mu_)@self.Gamma_))] # pick the vector from Gamma closest to h-mu
+        self.Gamma_ = self.Gamma_[:, np.argsort(self.evals_)[::-1]]
+        self.evals_ = np.sort(self.evals_)[::-1]
+        if self.rotation:
+            v = self.Gamma_[:,np.argmax(np.abs((h-self.mu_)@self.Gamma_))]
             w = h-self.mu_
-
-            beta = self.rotation_factor*weight # the proportion that we want to rotate by
-            A = self.make_rotation_matrix(v,w,beta) # rotate from v to h-mu by a portion beta
-            self.Gamma_ = A @ self.Gamma_ # apply the rotation matrix to Gamma
-
-            # another rotation, this time from the projection onto Gamma towards the data sample
-            v = self.Gamma_ @ self.Gamma_.T @ (h-self.mu_) # the projection of h-mu onto Gamma
-            beta = self.rotation_factor*weight # the proportion that we want to rotate by
-            A = self.make_rotation_matrix(v,w,beta) # rotate from v to h-mu by a portion beta
-            self.Gamma_ = A @ self.Gamma_ # apply the rotation matrix to Gamma
-
-
-        # calculate Lagrange multipliers and gradient of loss function
+            beta = self.rotation_factor*weight
+            self.Gamma_ = self._apply_rotation(v,w,beta,self.Gamma_)
+            v = self.Gamma_ @ (self.Gamma_.T @ (h-self.mu_))
+            beta = self.rotation_factor*weight
+            self.Gamma_ = self._apply_rotation(v,w,beta,self.Gamma_)
         Lagrange = self._Lagrange_matrix(h)
         g_Gamma = self._grad_Gamma(h, Lagrange, weight)
-
-        # update Gamma based on gradient
-        self.new_Gamma_ = (1-self.Gamma_learning_rate)*self.Gamma_ - self.Gamma_learning_rate*g_Gamma/((np.linalg.norm(h-self.mu_))**2) # normalize here, helps with convergence
-        # enforce that Gamma remains orthonormal
+        self.new_Gamma_ = (1-self.Gamma_learning_rate)*self.Gamma_ - self.Gamma_learning_rate*g_Gamma/((np.linalg.norm(h-self.mu_))**2)
         self.new_Gamma_, _ = np.linalg.qr(self.new_Gamma_)
-        # check if no columns of Gamma have abruptly flipped dircetion
         for i in range(self.d):
-          if self.Psitype != 0 and self.new_Gamma_[:,i] @ self.Gamma_[:,i] < 0:
-            self.Gamma_[:,i] = -self.new_Gamma_[:,i]
-          else:
-            self.Gamma_[:,i] = self.new_Gamma_[:,i]
-
-
+            if self.Psitype != 0 and self.new_Gamma_[:,i] @ self.Gamma_[:,i] < 0:
+                self.Gamma_[:,i] = -self.new_Gamma_[:,i]
+            else:
+                self.Gamma_[:,i] = self.new_Gamma_[:,i]
         return self
 
     def fit(self, X, y=None):
