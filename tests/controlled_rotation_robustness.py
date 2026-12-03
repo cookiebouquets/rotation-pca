@@ -77,6 +77,21 @@ def iterate_oja(X,D,d,rate):
         yield Q
 
 
+def iterate_grouse(X,D,d,rate):
+    U = np.eye(D,d)
+    for x in X:
+        w = U.T @ x
+        p = U @ w
+        r = x-p
+        pn = np.linalg.norm(p)
+        rn = np.linalg.norm(r)
+        if pn > 1e-12 and rn > 1e-12:
+            theta = rate*pn*rn
+            U = U + np.outer((np.cos(theta)-1)*p/pn + np.sin(theta)*r/rn,
+                             w/np.linalg.norm(w))
+        yield U
+
+
 def iterate_rotation(X,D,d,eta,rotation_factor,seed,Psitype=0,beta=.1,ksi=.1):
     state = np.random.get_state()
     np.random.seed(seed)
@@ -133,7 +148,7 @@ def iterate_robust_past(X,D,d,beta=.99,xi=1.96,lambda_mu=.95,
 
 
 PARAMS = ['eta','rotation_factor','oja_rate','Psitype','rb_beta','rb_ksi',
-          'past_beta','delta','xi','lambda_mu','lambda_sigma','window']
+          'past_beta','delta','xi','lambda_mu','lambda_sigma','window','grouse_rate']
 
 
 def config_grid(args):
@@ -150,6 +165,8 @@ def config_grid(args):
                 Psitype=psi,rb_beta=beta,rb_ksi=ksi)
     for rate in args.oja_rates:
         add('Oja (QR)','oja',oja_rate=rate)
+    for rate in getattr(args,'grouse_rates',[.001,.003,.01,.03,.1]):
+        add('GROUSE','grouse',grouse_rate=rate)
     for beta,delta in itertools.product(args.past_betas,args.past_deltas):
         add('PAST','past',past_beta=beta,delta=delta)
         for xi,lmu,lsig,window in itertools.product(args.robust_xis,args.robust_lambda_mu,
@@ -163,6 +180,8 @@ def estimator(X,D,d,c,seed):
     method=c['method']
     if method=='Oja (QR)':
         return iterate_oja(X,D,d,c['oja_rate'])
+    if method=='GROUSE':
+        return iterate_grouse(X,D,d,c['grouse_rate'])
     if method.startswith('RBST'):
         return iterate_rotation(X,D,d,c['eta'],c['rotation_factor'],seed,int(c['Psitype']),
                                 c['rb_beta'] if np.isfinite(c['rb_beta']) else .1,
@@ -284,13 +303,13 @@ def main():
     for name,default in [('angles',[15,45,75]),('tune-angles',[45,75]),('noise-sigmas',[.1]),
                          ('outlier-probs',[]),('outlier-scales',[]),('rotation-etas',[.2,.4,.6,.8]),
                          ('rotation-factors',[.001,.002,.005]),('oja-rates',[.003,.01,.03,.08]),
-                         ('rb-betas',[.01,.1]),('rb-ksis',[.1,1.]),('past-betas',[.95,.98,.99,.995]),
+                         ('grouse-rates',[.001,.003,.01,.03,.1]),('rb-betas',[.01,.1]),('rb-ksis',[.1,1.]),('past-betas',[.95,.98,.99,.995]),
                          ('past-deltas',[1.]),('robust-xis',[1.96,3.]),('robust-lambda-mu',[.95]),('robust-lambda-sigma',[.95])]:
         p.add_argument('--'+name,nargs='+',type=float,default=default)
     p.add_argument('--psitypes',nargs='+',type=int,choices=[0,1,2],default=[0,1,2])
     p.add_argument('--robust-windows',nargs='+',type=int,default=[9])
     p.add_argument('--outlier-modes',nargs='+',choices=['isotropic','fixed'],default=['isotropic'])
-    methods=['Oja (QR)','PAST','Residual-gated PAST']+[f'RBST (psi={i})' for i in range(3)]
+    methods=['Oja (QR)','GROUSE','PAST','Residual-gated PAST']+[f'RBST (psi={i})' for i in range(3)]
     p.add_argument('--methods',nargs='+',choices=methods,default=methods)
     p.add_argument('--threshold',type=float,default=.1)
     p.add_argument('--results-dir',type=Path,default=Path('results/controlled_rotation_pareto'))
@@ -302,7 +321,7 @@ def main():
         p.error('Invalid trial/sample count or persistence')
     if any(not 0<=a<=90 for a in args.angles+args.tune_angles):
         p.error('Angles must be between 0 and 90 degrees')
-    if any(x<=0 for x in args.rotation_etas+args.rotation_factors+args.oja_rates+args.rb_betas+args.past_deltas+args.robust_xis):
+    if any(x<=0 for x in args.rotation_etas+args.rotation_factors+args.oja_rates+args.grouse_rates+args.rb_betas+args.past_deltas+args.robust_xis):
         p.error('Positive hyperparameters required')
     if any(not 0<x<=1 for x in args.past_betas) or any(not 0<=x<1 for x in args.robust_lambda_mu+args.robust_lambda_sigma):
         p.error('Invalid forgetting factors')
