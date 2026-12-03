@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import os
+for _var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_var] = "1"
 import itertools
 import json
 import logging
@@ -12,9 +15,9 @@ import numpy as np
 import pandas as pd
 
 try:
-    from .controlled_rotation_robustness import config_grid, estimator, sustained_recovery
+    from .controlled_rotation_robustness import config_grid, estimator, sustained_recovery, run_jobs, atomic_csv
 except ImportError:
-    from controlled_rotation_robustness import config_grid, estimator, sustained_recovery
+    from controlled_rotation_robustness import config_grid, estimator, sustained_recovery, run_jobs, atomic_csv
 
 
 def sample_curve(dataset, state, n, rng, noise):
@@ -124,20 +127,41 @@ def evaluate(args, data, config, seed, shift):
         contamination_fraction=fraction)
 
 
+_stream_cache = (None, None)
+
+
+def _nonlinear_job(job):
+    global _stream_cache
+    args,dataset,shift,mode,prob,scale,calibration,i,seed,c = job
+    key=(dataset,shift,mode,prob,scale,seed)
+    if _stream_cache[0] != key:
+        _stream_cache=(key,stream(args,dataset,shift,mode,prob,scale,seed,calibration))
+    data=_stream_cache[1]
+    return dict(trial=i,seed=seed,**c,**evaluate(args,data,c,seed,shift))
+
+
 def phase(args, folder, dataset, shift, mode, prob, scale, calibration, configs, name, count):
-    rows = []
-    start = time.perf_counter()
-    total = count*len(configs)
+    global _stream_cache
+    _stream_cache=(None,None)
+    rows=[]
+    start=last=time.monotonic()
+    jobs=[]
     for i in range(count):
-        seed = args.seed+i+(1_000_000_000 if name=='test' else 0)
-        data = stream(args,dataset,shift,mode,prob,scale,seed,calibration)
+        seed=args.seed+i+(1_000_000_000 if name=='test' else 0)
         for c in configs:
-            rows.append(dict(trial=i,seed=seed,**c,**evaluate(args,data,c,seed,shift)))
-        df = pd.DataFrame(rows)
-        df.to_csv(folder/f'{name}_trials.csv',index=False)
-        elapsed = time.perf_counter()-start
-        logging.info('%s %s: %d/%d runs | %.1fs elapsed | %.1fs ETA',folder.name,name,len(rows),total,elapsed,elapsed*(total-len(rows))/len(rows))
-    return df
+            jobs.append((args,dataset,shift,mode,prob,scale,calibration,i,seed,c))
+    total=len(jobs)
+    for row in run_jobs(_nonlinear_job,jobs,args.workers):
+        rows.append(row)
+        done=len(rows)
+        now=time.monotonic()
+        if done==total or done%args.log_every==0 or now-last>=30:
+            df=pd.DataFrame(rows).sort_values(['trial','config_id'])
+            atomic_csv(df,folder/f'{name}_trials.csv')
+            elapsed=now-start
+            logging.info('%s %s: %d/%d runs | %.1fs elapsed | %.1fs ETA',folder.name,name,done,total,elapsed,elapsed*(total-done)/done)
+            last=now
+    return pd.DataFrame(rows).sort_values(['trial','config_id']).reset_index(drop=True)
 
 
 def select(dev, shift):
@@ -187,7 +211,11 @@ def main():
     p.add_argument('--grasta-iters',nargs='+',type=int,default=[30])
     p.add_argument('--output',type=Path,default=Path('results/rbst_nonlinear'))
     p.add_argument('--quick',action='store_true')
+    p.add_argument('--workers',type=int,default=1)
+    p.add_argument('--log-every',type=int,default=10)
     args=p.parse_args()
+    if min(args.workers,args.log_every)<1:
+        p.error("workers and log-every must be positive")
     if args.quick:
         args.M,args.d=12,2
         args.n_pre,args.n_post=40,50
@@ -210,6 +238,7 @@ def main():
     args.output.mkdir(parents=True,exist_ok=True)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(message)s',handlers=[logging.StreamHandler(),logging.FileHandler(args.output/'run.log',mode='w')])
     (args.output/'settings.json').write_text(json.dumps(vars(args),default=str,indent=2))
+    logging.info('Workers: %d; timings under parallel execution include contention',args.workers)
     summaries=[]
     for dataset in args.datasets:
         calibration=setup(args,dataset)

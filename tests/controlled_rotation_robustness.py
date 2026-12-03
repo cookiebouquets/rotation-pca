@@ -1,5 +1,13 @@
 from __future__ import annotations
 import argparse
+import os
+import time
+import json
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import multiprocessing as mp
+from functools import lru_cache
+for _var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_var] = "1"
 import itertools
 from pathlib import Path
 
@@ -10,7 +18,10 @@ from LokerePraxis import dorkPCA, grassmann_distance
 try:
     from .grasta import iterate_grasta
 except ImportError:
-    from grasta import iterate_grasta
+    try:
+        from grasta import iterate_grasta
+    except ImportError:
+        iterate_grasta = None
 
 
 def make_bases(D, d, angle, rng):
@@ -22,13 +33,43 @@ def make_bases(D, d, angle, rng):
     return B0, np.cos(a)*B0 + np.sin(a)*C
 
 
+def spectrum_values(d, spectrum='linear', lambda_max=5., lambda_min=2., normalize_spectrum=False):
+    if not (np.isfinite(lambda_max) and np.isfinite(lambda_min) and lambda_max >= lambda_min > 0):
+        raise ValueError('Require finite lambda_max >= lambda_min > 0')
+    if spectrum not in ('linear', 'geometric'):
+        raise ValueError('Unknown spectrum')
+    values = (np.geomspace if spectrum == 'geometric' else np.linspace)(lambda_max, lambda_min, d)
+    if normalize_spectrum:
+        values *= np.linspace(5, 2, d).sum() / values.sum()
+    return values
+
+
+def run_jobs(worker, jobs, workers):
+    if workers == 1:
+        for job in jobs:
+            yield worker(job)
+    else:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+            futures = [pool.submit(worker, job) for job in jobs]
+            for future in as_completed(futures):
+                yield future.result()
+
+
+def atomic_csv(df, path):
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    df.to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
 def make_data(D, d, angle, seed, n_pre, n_post, noise,
-              outlier_prob=0., outlier_scale=0., outlier_mode='isotropic'):
+              outlier_prob=0., outlier_scale=0., outlier_mode='isotropic',
+              spectrum='linear', lambda_max=5., lambda_min=2., normalize_spectrum=False):
     base_rng, signal_rng, noise_rng, event_rng, direction_rng = [
         np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(5)]
     B0, B1 = make_bases(D, d, angle, base_rng)
     n = n_pre + n_post
-    signal = signal_rng.normal(size=(n,d))*np.sqrt(np.linspace(5,2,d))
+    eigenvalues = spectrum_values(d, spectrum, lambda_max, lambda_min, normalize_spectrum)
+    signal = signal_rng.normal(size=(n,d))*np.sqrt(eigenvalues)
     X = np.empty((n,D))
     X[:n_pre] = signal[:n_pre] @ B0.T
     X[n_pre:] = signal[n_pre:] @ B1.T
@@ -171,6 +212,8 @@ def estimator(X,D,d,c,seed):
     if method=='Oja (QR)':
         return iterate_oja(X,D,d,c['oja_rate'])
     if method=='GRASTA':
+        if iterate_grasta is None:
+            raise ImportError('GRASTA selected but grasta.py is unavailable')
         return iterate_grasta(X,D,d,c['grasta_scale'],int(c['grasta_iters']))
     if method=='GROUSE':
         return iterate_grouse(X,D,d,c['grouse_rate'])
@@ -211,22 +254,52 @@ def one_trial(X,B0,B1,n_pre,config,D,d,seed,threshold,persistence,keep_trace=Fal
     return result,post if keep_trace else None
 
 
+@lru_cache(maxsize=1)
+def _linear_data(D,d,angle,seed,n_pre,n_post,noise,prob,scale,mode,spectrum,lambda_max,lambda_min,normalize):
+    return make_data(D,d,angle,seed,n_pre,n_post,noise,prob,scale,mode,spectrum,lambda_max,lambda_min,normalize)
+
+
+def _linear_job(job):
+    args,phase,angle,trial,seed,scenario,config,keep = job
+    X,B0,B1 = _linear_data(args.D,args.d,angle,seed,args.n_pre,args.n_post,
+                           scenario['noise_sigma'],scenario['outlier_prob'],scenario['outlier_scale'],scenario['outlier_mode'],
+                           args.spectrum,args.lambda_max,args.lambda_min,args.normalize_spectrum)
+    result,post = one_trial(X,B0,B1,args.n_pre,config,args.D,args.d,seed,args.threshold,args.persistence,keep)
+    record = dict(phase=phase,**scenario,angle=angle,trial=trial,seed=seed,**config,**result)
+    traces = [] if not keep else [dict(**scenario,angle=angle,trial=trial,config_id=config['config_id'],
+                                       method=config['method'],post_t=t+1,error=float(v)) for t,v in enumerate(post)]
+    return record,traces
+
+
 def run_phase(args,phase,angles,configs,trials,seed_offset,scenario,save_trajectories=False):
     records,traces=[],[]
+    jobs=[]
     for angle in angles:
         for trial in range(trials):
             seed=args.seed+seed_offset+100000*int(round(angle*100))+trial
-            X,B0,B1=make_data(args.D,args.d,angle,seed,args.n_pre,args.n_post,
-                               scenario['noise_sigma'],scenario['outlier_prob'],scenario['outlier_scale'],scenario['outlier_mode'])
             for config in configs:
-                keep=save_trajectories and trial<args.trajectory_trials
-                result,post=one_trial(X,B0,B1,args.n_pre,config,args.D,args.d,seed,args.threshold,args.persistence,keep)
-                records.append(dict(phase=phase,**scenario,angle=angle,trial=trial,seed=seed,**config,**result))
-                if keep:
-                    traces.extend(dict(**scenario,angle=angle,trial=trial,config_id=config['config_id'],
-                                       method=config['method'],post_t=t+1,error=float(v)) for t,v in enumerate(post))
-        print(f"{scenario['scenario_id']} {phase}: completed angle {angle:g} × {trials} trials × {len(configs)} configs",flush=True)
-    return pd.DataFrame(records),pd.DataFrame(traces)
+                jobs.append((args,phase,angle,trial,seed,scenario,config,save_trajectories and trial<args.trajectory_trials))
+    total=len(jobs)
+    start=last=time.monotonic()
+    folder=args.results_dir/'checkpoints'/scenario['scenario_id']
+    folder.mkdir(parents=True,exist_ok=True)
+    for record,trace in run_jobs(_linear_job,jobs,args.workers):
+        records.append(record)
+        traces.extend(trace)
+        done=len(records)
+        now=time.monotonic()
+        if done==total or done%args.log_every==0 or now-last>=30:
+            atomic_csv(pd.DataFrame(records).sort_values(['angle','trial','config_id']),folder/f'{phase}_trials.csv')
+            if traces:
+                atomic_csv(pd.DataFrame(traces).sort_values(['angle','trial','config_id','post_t']),folder/f'{phase}_trajectories.csv')
+            elapsed=now-start
+            print(f"{scenario['scenario_id']} {phase}: {done}/{total} runs | {elapsed:.1f}s elapsed | {elapsed*(total-done)/done:.1f}s ETA",flush=True)
+            last=now
+    df=pd.DataFrame(records).sort_values(['angle','trial','config_id']).reset_index(drop=True)
+    trace_df=pd.DataFrame(traces)
+    if not trace_df.empty:
+        trace_df=trace_df.sort_values(['angle','trial','config_id','post_t']).reset_index(drop=True)
+    return df,trace_df
 
 
 def aggregate(df,keys):
@@ -308,7 +381,19 @@ def main():
     p.add_argument('--threshold',type=float,default=.1)
     p.add_argument('--results-dir',type=Path,default=Path('results/controlled_rotation_pareto'))
     p.add_argument('--plots-dir',type=Path,default=Path('plots/controlled_rotation_pareto'))
+    p.add_argument('--spectrum',choices=['linear','geometric'],default='linear')
+    p.add_argument('--lambda-max',type=float,default=5.)
+    p.add_argument('--lambda-min',type=float,default=2.)
+    p.add_argument('--normalize-spectrum',action='store_true')
+    p.add_argument('--workers',type=int,default=1)
+    p.add_argument('--log-every',type=int,default=10)
     args=p.parse_args()
+    if min(args.workers,args.log_every)<1:
+        p.error('workers and log-every must be positive')
+    try:
+        eigenvalues=spectrum_values(args.d,args.spectrum,args.lambda_max,args.lambda_min,args.normalize_spectrum)
+    except ValueError as exc:
+        p.error(str(exc))
     if args.d<1 or args.D<2*args.d:
         p.error('Require D >= 2*d and d >= 1')
     if min(args.dev_trials,args.test_trials,args.n_pre,args.persistence)<1 or args.n_post<args.persistence or max(args.dev_trials,args.test_trials)>=100000:
@@ -332,6 +417,8 @@ def main():
         p.error('No configurations selected')
     args.results_dir.mkdir(parents=True,exist_ok=True)
     args.plots_dir.mkdir(parents=True,exist_ok=True)
+    (args.results_dir/"settings.json").write_text(json.dumps(dict(vars(args),eigenvalues=eigenvalues.tolist()),default=str,indent=2))
+    print(f"Workers: {args.workers}; eigenvalues: {eigenvalues.tolist()}",flush=True)
     outputs={k:[] for k in ['development_trials','development_selection','test_trials','test_summary','test_by_angle','test_trajectories']}
     keys=['method','config_id']+PARAMS
     for scenario in scenarios(args):
@@ -351,6 +438,9 @@ def main():
         path.mkdir(parents=True,exist_ok=True)
         plot_frontier(dev_agg,path/'development_grid.png',f'{name}: development grid (selection only)')
         plot_frontier(test_agg,path/'heldout_tradeoff.png',f'{name}: held-out accuracy/recovery')
+        for k,frames in outputs.items():
+            if frames:
+                atomic_csv(pd.concat(frames,ignore_index=True),args.results_dir/(k+'.csv'))
         print(test_agg[['method','config_id','mean_steady','mean_restricted_recovery','success_rate','mean_post_error']].to_string(index=False),flush=True)
     for k,frames in outputs.items():
         if frames:
