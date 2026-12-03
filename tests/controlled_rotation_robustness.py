@@ -1,19 +1,3 @@
-"""Held-out robustness and accuracy/recovery comparisons for Rotation-PCA vs QR-Oja.
-
-Example (small exploratory run):
-    uv run python -m tests.controlled_rotation_pareto \
-      --D 20 --d 5 --dev-trials 5 --test-trials 20 \
-      --angles 15 45 75 --tune-angles 45 75 \
-      --n-pre 1000 --n-post 2000
-
-Development seeds choose a Pareto frontier across (steady-state error,
-*restricted* recovery time); only those configurations are tested on new seeds.
-No test-set tuning. Different angles share matched streams across estimators.
-
-The original script's Grassmann metric and 20-sample sustained recovery rule
-are preserved. The censored recovery metric counts failures as n_post+1;
-median_recovery_successful is shown only as a descriptive supplement.
-"""
 from __future__ import annotations
 import argparse
 import itertools
@@ -23,6 +7,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from LokerePraxis import dorkPCA, grassmann_distance
+try:
+    from .grasta import iterate_grasta
+except ImportError:
+    from grasta import iterate_grasta
 
 
 def make_bases(D, d, angle, rng):
@@ -148,7 +136,7 @@ def iterate_robust_past(X,D,d,beta=.99,xi=1.96,lambda_mu=.95,
 
 
 PARAMS = ['eta','rotation_factor','oja_rate','Psitype','rb_beta','rb_ksi',
-          'past_beta','delta','xi','lambda_mu','lambda_sigma','window','grouse_rate']
+          'past_beta','delta','xi','lambda_mu','lambda_sigma','window','grouse_rate','grasta_scale','grasta_iters']
 
 
 def config_grid(args):
@@ -167,6 +155,8 @@ def config_grid(args):
         add('Oja (QR)','oja',oja_rate=rate)
     for rate in getattr(args,'grouse_rates',[.001,.003,.01,.03,.1]):
         add('GROUSE','grouse',grouse_rate=rate)
+    for scale,iters in itertools.product(getattr(args,'grasta_scales',[.03,.1,.3]),getattr(args,'grasta_iters',[30])):
+        add('GRASTA','grasta',grasta_scale=scale,grasta_iters=iters)
     for beta,delta in itertools.product(args.past_betas,args.past_deltas):
         add('PAST','past',past_beta=beta,delta=delta)
         for xi,lmu,lsig,window in itertools.product(args.robust_xis,args.robust_lambda_mu,
@@ -180,6 +170,8 @@ def estimator(X,D,d,c,seed):
     method=c['method']
     if method=='Oja (QR)':
         return iterate_oja(X,D,d,c['oja_rate'])
+    if method=='GRASTA':
+        return iterate_grasta(X,D,d,c['grasta_scale'],int(c['grasta_iters']))
     if method=='GROUSE':
         return iterate_grouse(X,D,d,c['grouse_rate'])
     if method.startswith('RBST'):
@@ -309,7 +301,9 @@ def main():
     p.add_argument('--psitypes',nargs='+',type=int,choices=[0,1,2],default=[0,1,2])
     p.add_argument('--robust-windows',nargs='+',type=int,default=[9])
     p.add_argument('--outlier-modes',nargs='+',choices=['isotropic','fixed'],default=['isotropic'])
-    methods=['Oja (QR)','GROUSE','PAST','Residual-gated PAST']+[f'RBST (psi={i})' for i in range(3)]
+    p.add_argument('--grasta-scales',nargs='+',type=float,default=[.03,.1,.3])
+    p.add_argument('--grasta-iters',nargs='+',type=int,default=[30])
+    methods=['Oja (QR)','GROUSE','GRASTA','PAST','Residual-gated PAST']+[f'RBST (psi={i})' for i in range(3)]
     p.add_argument('--methods',nargs='+',choices=methods,default=methods)
     p.add_argument('--threshold',type=float,default=.1)
     p.add_argument('--results-dir',type=Path,default=Path('results/controlled_rotation_pareto'))
@@ -331,6 +325,8 @@ def main():
         p.error('Specify valid contamination probabilities and scales together')
     if args.bootstrap_resamples<0 or (args.bootstrap_resamples and args.test_trials<2):
         p.error('Bootstrap requires at least two test trials')
+    if any(not np.isfinite(x) or x<=0 for x in args.grasta_scales) or min(args.grasta_iters)<1:
+        p.error("Invalid GRASTA grid")
     configs=config_grid(args)
     if not configs:
         p.error('No configurations selected')

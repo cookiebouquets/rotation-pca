@@ -88,7 +88,7 @@ def stream(args, dataset, shift, mode, prob, scale, seed, calibration):
 def grid(args):
     return config_grid(SimpleNamespace(psitypes=[0,1,2], rotation_etas=args.etas,
         rotation_factors=args.rotations, rb_betas=args.rb_betas, rb_ksis=args.rb_ksis,
-        oja_rates=args.oja_rates, grouse_rates=args.grouse_rates, past_betas=args.past_betas, past_deltas=[1.],
+        oja_rates=args.oja_rates, grouse_rates=args.grouse_rates, grasta_scales=args.grasta_scales, grasta_iters=args.grasta_iters, past_betas=args.past_betas, past_deltas=[1.],
         robust_xis=[1.96,3.], robust_lambda_mu=[.95], robust_lambda_sigma=[.95],
         robust_windows=[9], methods=args.methods))
 
@@ -176,13 +176,15 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--datasets',nargs='+',choices=['circles','moons'],default=['circles','moons'])
     p.add_argument('--shifts',nargs='+',choices=['abrupt','gradual'],default=['abrupt','gradual'])
-    p.add_argument('--methods',nargs='+',default=['Oja (QR)','GROUSE','PAST','Residual-gated PAST','RBST (psi=0)','RBST (psi=1)','RBST (psi=2)'])
+    p.add_argument('--methods',nargs='+',default=['Oja (QR)','GROUSE','GRASTA','PAST','Residual-gated PAST','RBST (psi=0)','RBST (psi=1)','RBST (psi=2)'])
     for name,value in [('M',32),('d',5),('n-pre',1000),('n-post',1500),('dev-trials',3),('test-trials',10),('seed',42),('persistence',20),('bootstrap',1000),('reference-knots',21),('reference-samples',20000)]:
         p.add_argument('--'+name,type=int,default=value)
     for name,value in [('noise',.05),('center-rate',.01),('bandwidth',.6),('threshold',.1),('outlier-prob',.1)]:
         p.add_argument('--'+name,type=float,default=value)
     for name,value in [('outlier-scales',[1.,3.]),('etas',[.2,.8,2.]),('rotations',[.002,.01]),('rb-betas',[.1,1.,10.]),('rb-ksis',[.1,1.]),('oja-rates',[.01,.05,.2]),('past-betas',[.95,.99,.995]),('grouse-rates',[.001,.003,.01,.03,.1])]:
         p.add_argument('--'+name,nargs='+',type=float,default=value)
+    p.add_argument('--grasta-scales',nargs='+',type=float,default=[.03,.1,.3])
+    p.add_argument('--grasta-iters',nargs='+',type=int,default=[30])
     p.add_argument('--output',type=Path,default=Path('results/rbst_nonlinear'))
     p.add_argument('--quick',action='store_true')
     args=p.parse_args()
@@ -194,11 +196,15 @@ def main():
         args.etas,args.rotations,args.rb_betas,args.rb_ksis=[.8],[.002],[1.],[.1]
         args.oja_rates,args.past_betas,args.outlier_scales=[.05],[.99],[1.]
         args.grouse_rates=[.01]
+        args.grasta_scales=[.1]
+        args.grasta_iters=[30]
         args.bootstrap=100
     if not (0<args.d<args.M and args.reference_knots>=2 and args.reference_samples>args.M and args.n_pre>0 and args.n_post>=args.persistence>0 and args.dev_trials>0 and args.test_trials>=2 and args.bootstrap>0 and args.bandwidth>0 and 0<args.center_rate<=1 and 0<=args.outlier_prob<=1 and args.noise>=0 and all(a>0 for a in args.outlier_scales)):
         p.error('Invalid dimensions, reference size, trial counts, or noise settings')
     if any(not np.isfinite(r) or r<=0 for r in args.grouse_rates):
         p.error('GROUSE learning rates must be finite and positive')
+    if any(not np.isfinite(x) or x<=0 for x in args.grasta_scales) or min(args.grasta_iters)<1:
+        p.error("Invalid GRASTA grid")
     configs=grid(args)
     if not configs or set(args.methods)!=set(c['method'] for c in configs): p.error('Invalid methods or empty grid')
     args.output.mkdir(parents=True,exist_ok=True)
